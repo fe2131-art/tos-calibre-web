@@ -1,0 +1,218 @@
+# ============================================================
+# Calibre-Web 0.6.28 for TOS 7 (#1112)
+# - Upstream: https://github.com/janeczku/calibre-web
+#   (GPL-3.0, see upstream-LICENSE.txt).
+#   Image definition: https://github.com/linuxserver/docker-calibre-web
+#   (GPL-3.0; OCI label GPL-3.0-only).
+# - Image: linuxserver/calibre-web:0.6.28 on Docker Hub.
+#   Measured via the Hub + registry APIs on 2026-12-29: amd64
+#   284,064,189 B
+#   sha256:baefd4f6162065f3460c5f5caaf1dfd698779d39b3501a80d364b304d54f956e,
+#   arm64 276,150,361 B
+#   sha256:79f667eccdb9caef2160ed47b6fe73ebd47a60612c526aa83a968ca1341e8d3c;
+#   manifest index sha256:116efb31d67d1b46481fd3e4365ef7ae65fea8c84bdc155022b49a167cd4a4ad.
+#   The version tag 0.6.28 is pinned; latest is prohibited.
+#   Upstream publishes no image of its own; the README's Docker Images
+#   section lists linuxserver/calibre-web as the only pre-built
+#   image (Deluge precedent, same shape).
+# - License: GPL-3.0 per the upstream repo SPDX (image OCI label
+#   says GPL-3.0-only; source file headers say "or (at your
+#   option) any later version" -- see research section 2).
+# - Single container, one published port: WebUI on 8083 inside,
+#   19726 on the NAS. No other port is exposed by the image.
+# - Data: /config holds app.db (SQLite), gdrive.db,
+#   client_secrets.json, the encryption key and the cache/;
+#   /books holds the Calibre library (metadata.db + book files).
+#   Both live under the app data folder.
+# - Non-root: the stock entrypoint is s6-overlay /init. The
+#   image runs its service as user abc via s6-setuidgid and its
+#   init script chowns /config (lsiown) -- all root-only, so the
+#   stock init cannot run as uid 1000. This package therefore
+#   uses an inline entrypoint that bypasses /init entirely and
+#   runs cps.py directly (same bridge pattern as Deluge #1013):
+#   CONFIG_DIR / BOOKS_DIR probe (D18 live-dir fallback) ->
+#   client_secrets.json + cache dir -> first-start random admin
+#   password (via the upstream -s CLI, which creates app.db and
+#   sets the password in one call) -> kepubify path update ->
+#   exec cps.py. The app itself then runs as uid 1000. No
+#   capabilities are added, no privileged, no host network.
+# - Secrets (F10): no literal secret is baked into this file.
+#   The admin password is generated once per instance into
+#   /config/calibre-web-admin-password.txt (mode 600); the
+#   well-known default admin/admin123 (upstream ub.py
+#   create_admin_user, verified) never remains. If app.db
+#   exists without the password file (e.g. data restored from
+#   a stock install), the password is regenerated the same way
+#   so the default cannot survive.
+# - Library (first run): calibre-web does NOT create a new
+#   Calibre database -- setup_db returns None when metadata.db
+#   is missing (upstream db.py, verified). Put an existing
+#   Calibre library, or the upstream sample metadata.db, into
+#   the books folder, then set "Location of Calibre database"
+#   to /books in Database Configuration (/admin/dbconfig).
+#   Disclosed in all 26 langs.
+# - Ebook conversion: the Calibre binaries (ebook-convert) are
+#   NOT included (the optional DOCKER_MODS universal-calibre
+#   layer is not set). kepubify (/usr/bin/kepubify) is included.
+# - External connections (C8, verified true against upstream
+#   0.6.28 master): no telemetry; the self-updater contacts
+#   api.github.com only when an admin triggers an update check
+#   in the admin UI (it never runs automatically); metadata
+#   providers, Google Drive, Kobo sync and OAuth connect only
+#   when configured or used. Plain HTTP by design; trusted LAN
+#   only.
+# - /tmp is intentionally NOT bind-mounted: the image's own
+#   /tmp stays writable for the live-dir fallback even if a
+#   TOS /tmp volume were root-owned in the review lab.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: linuxserver/calibre-web:0.6.28
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - TZ=UTC
+      - PUID=1000
+      - PGID=1000
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/config:/config
+      - /Volume1/DockerAppData/__APP_ID__/books:/books
+    ports:
+      - "19726:8083"
+    # Inline entrypoint (boot-checked runtime text, see
+    # research/terramaster-apps-1112.md section 4).
+    # Runs as uid 1000. Replaces the stock s6 /init, which
+    # needs root (writable /run, lsiown chown, s6-setuidgid
+    # abc). Mirrors the stock order (init-calibre-web-config,
+    # then svc-calibre-web) minus the root-only steps.
+    # In this block, $$ is a literal dollar (TOS interpolation).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        # WRAPPER-BEGIN
+        #!/bin/sh
+        # Calibre-Web 0.6.28 inline entrypoint.
+        # Mirrors the stock order (init-calibre-web-config, then
+        # svc-calibre-web) minus the root-only steps (lsiown
+        # chown, s6-setuidgid abc, ImageMagick policy.xml
+        # symlink into /etc).
+        set -eu
+        export HOME=/tmp
+        export TMPDIR=/tmp
+        export TZ=UTC PUID=1000 PGID=1000
+        # CONFIG_DIR probe: the review lab creates appdata
+        # root-owned (D18 pattern), so fall back to a live dir
+        # under /tmp when /config is not writable. On a normal
+        # install /config is used.
+        if touch /config/.wprobe 2>/dev/null; then
+          rm -f /config/.wprobe
+          CONFIG_DIR=/config
+        else
+          echo "WARNING: /config is not writable, using live dir /tmp/calibre-web-live/config (data will NOT persist across container recreation)" >&2
+          CONFIG_DIR=/tmp/calibre-web-live/config
+          mkdir -p "$$CONFIG_DIR"
+          # Take in readable existing settings first, so an
+          # upgrade keeps its users and passwords. cp -a
+          # copies the source dir mode too, so re-add write
+          # permission right after (HabitTrove trap: a 555
+          # source would make the live dir read-only).
+          for f in /config/app.db /config/app.db-wal /config/app.db-shm /config/gdrive.db /config/client_secrets.json /config/calibre-web-admin-password.txt; do
+            if [ -r "$$f" ] && [ ! -e "$$CONFIG_DIR/$$(basename "$$f")" ]; then
+              cp -a "$$f" "$$CONFIG_DIR/"
+            fi
+          done
+          chmod -R u+w "$$CONFIG_DIR"
+          # An imported password file keeps its 600 mode via
+          # cp -a; make sure it is 600 even if the source was
+          # looser (the live dir is a fresh copy).
+          [ -f "$$CONFIG_DIR/calibre-web-admin-password.txt" ] && chmod 600 "$$CONFIG_DIR/calibre-web-admin-password.txt"
+          if [ -f /config/app.db ] && [ ! -r /config/app.db ]; then
+            echo "WARNING: /config/app.db exists but is not readable, starting with a fresh database and a new random admin password" >&2
+          fi
+        fi
+        # BOOKS_DIR probe: same D18 pattern. Library files are
+        # never copied into the live dir (too large); books
+        # added in fallback mode do not persist.
+        if touch /books/.wprobe 2>/dev/null; then
+          rm -f /books/.wprobe
+          BOOKS_DIR=/books
+        else
+          echo "WARNING: /books is not writable, using live dir /tmp/calibre-web-live/books (books added here will NOT persist across container recreation)" >&2
+          BOOKS_DIR=/tmp/calibre-web-live/books
+          mkdir -p "$$BOOKS_DIR"
+        fi
+        export CALIBRE_DBPATH="$$CONFIG_DIR"
+        mkdir -p "$$CONFIG_DIR/cache"
+        export CACHE_DIR="$$CONFIG_DIR/cache"
+        # Stock init-calibre-web-config creates an empty
+        # client_secrets.json when missing; do the same.
+        if [ ! -f "$$CONFIG_DIR/client_secrets.json" ]; then
+          echo "{}" > "$$CONFIG_DIR/client_secrets.json"
+        fi
+        # First-start admin password: the upstream default is
+        # the well-known admin/admin123 (ub.py
+        # create_admin_user, verified). Replace it with a
+        # random password on first start and store it in a
+        # 600 file the user can read; never leave the default.
+        # The upstream CLI does both steps in one call:
+        # `cps.py -p <db> -s admin:<pw>` creates app.db (with
+        # admin/admin123) and then sets the new password and
+        # exits 0 without starting the server. Also regenerate
+        # when app.db exists without the password file (data
+        # restored from a stock install), so the default can
+        # never survive.
+        if [ ! -f "$$CONFIG_DIR/app.db" ] || [ ! -f "$$CONFIG_DIR/calibre-web-admin-password.txt" ]; then
+          PW=$$(python3 -c "import secrets,random; l='abcdefghjkmnpqrstuvwxyz'; u='ABCDEFGHJKMNPQRSTUVWXYZ'; d='23456789'; s='-_'; r=random.SystemRandom(); p=[r.choice(l) for _ in range(6)]+[r.choice(u) for _ in range(6)]+[r.choice(d) for _ in range(6)]+[r.choice(s) for _ in range(2)]; r.shuffle(p); print(''.join(p))")
+          printf '%s\n' "$$PW" > "$$CONFIG_DIR/calibre-web-admin-password.txt"
+          chmod 600 "$$CONFIG_DIR/calibre-web-admin-password.txt"
+          python3 /app/calibre-web/cps.py -p "$$CONFIG_DIR/app.db" -s "admin:$$PW"
+          # Stock init-calibre-web-config sets the kepubify
+          # path in app.db when empty; do the same when
+          # sqlite3 is available. The value is /tmp/kepubify
+          # (the executable copy made below), not
+          # /usr/bin/kepubify: the stock binary ships mode 644
+          # and stock init chmods it +x as root, which uid 1000
+          # cannot do.
+          if command -v sqlite3 >/dev/null 2>&1; then
+            sqlite3 "$$CONFIG_DIR/app.db" "update settings set config_kepubifypath='/tmp/kepubify' where config_kepubifypath is NULL or LENGTH(config_kepubifypath)=0;" || echo "WARNING: kepubify path update failed" >&2
+          else
+            echo "WARNING: sqlite3 not found, kepubify path not preset in app.db" >&2
+          fi
+        fi
+        # Stock init-calibre-web-config does `chmod +x
+        # /usr/bin/kepubify` (the image ships it mode 644).
+        # As uid 1000 /usr/bin is read-only, mirror the step by
+        # copying it to /tmp and pointing the setting at the
+        # executable copy. Runs on every start (a stored
+        # /usr/bin/kepubify value from an older build is
+        # corrected too); the copy is re-made each start so the
+        # stored path stays valid across restarts.
+        if [ -f /usr/bin/kepubify ] && [ ! -x /usr/bin/kepubify ]; then
+          cp /usr/bin/kepubify /tmp/kepubify && chmod +x /tmp/kepubify
+          if command -v sqlite3 >/dev/null 2>&1 && [ -f "$$CONFIG_DIR/app.db" ]; then
+            sqlite3 "$$CONFIG_DIR/app.db" "update settings set config_kepubifypath='/tmp/kepubify' where config_kepubifypath is NULL or LENGTH(config_kepubifypath)=0 or config_kepubifypath='/usr/bin/kepubify';" || echo "WARNING: kepubify path update failed" >&2
+          fi
+        fi
+        # Start the server in the foreground (same binary and
+        # working directory as the stock s6 service).
+        cd /app/calibre-web
+        exec python3 /app/calibre-web/cps.py
+        # WRAPPER-END
+    # Healthcheck: the image ships no HEALTHCHECK, so probe
+    # the login page (200 even logged out). Provisional: the
+    # boot check confirms GET /login answers 200.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://127.0.0.1:8083/login || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 19726
+    protocol: http
