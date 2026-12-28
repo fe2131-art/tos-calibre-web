@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- Calibre-Web: an open book with a bookmark. Self-drawn, no trademark. -->
+  <path d="M32 14 L8 20 V52 L32 46 Z" fill="#2f6fb2" stroke="#16324f" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M32 14 L56 20 V52 L32 46 Z" fill="#4a90d9" stroke="#16324f" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M32 14 V46" fill="none" stroke="#16324f" stroke-width="2"/>
+  <path d="M14 26 L26 23 M14 32 L26 29 M14 38 L26 35" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>
+  <path d="M38 23 L50 26 M38 29 L50 32 M38 35 L50 38" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>
+  <path d="M44 8 h8 v16 l-4 -3 -4 3 Z" fill="#e8a13a" stroke="#16324f" stroke-width="2" stroke-linejoin="round"/>
+</svg>
